@@ -143,7 +143,19 @@ if wanted:
     if missing:
         sys.exit("{} names devices this node does not expose: {}".format(
             source, ", ".join(missing)))
-    chosen = [by_name[n] for n in wanted[:2]]
+    # An index and a UUID can name the same card, so de-duplicate on the resolved device
+    # rather than on the name. Putting both servers on one GPU would still pass the
+    # per-GPU memory check below and could even run green without ever moving a KV block
+    # between devices, which is the whole point of the test.
+    chosen, seen = [], set()
+    for name in wanted:
+        gpu = by_name[name]
+        if gpu["uuid"] not in seen:
+            seen.add(gpu["uuid"])
+            chosen.append(gpu)
+    if len(chosen) < 2:
+        sys.exit("{} names only one distinct GPU: {}".format(source, " ".join(wanted)))
+    chosen = chosen[:2]
 else:
     chosen = sorted((g for g in gpus if fits(g)), key=lambda g: -g["free"])[:2]
 
