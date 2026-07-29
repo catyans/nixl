@@ -87,8 +87,82 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Pick the two GPUs the prefill and decode servers run on. Pinning them to indices 0 and 1
+# made this job ignore its own SLURM allocation: the node has 4 GB200s and the job requests
+# --gres=gpu:2, but the enroot container is not device-constrained (nvidia-smi -L lists all
+# four cards), so index 0 is the node's first physical GPU regardless of which two SLURM
+# handed out. When the allocation was not 0 and 1, the servers landed on another tenant's
+# cards -- the prefill saw ~15 GiB free of 186 GiB while its sibling card was untouched, then
+# died with "Not enough memory" (SGLang) or a free-memory ValueError (vLLM), and the health
+# check burned its full timeout waiting on a process that was already gone.
+#
+# So prefer the allocation SLURM gave us. If it is not visible in the environment, fall back
+# to the two emptiest visible cards, which at least avoids the cards someone else is already
+# using. Selecting by UUID keeps the choice unambiguous no matter how the frameworks
+# enumerate devices, and either way the pick is checked for free memory up front so a doomed
+# run fails in seconds with the per-GPU numbers instead of after the health-check timeout.
+select_gpus() {
+  GPU_TABLE="$(nvidia-smi --query-gpu=index,uuid,memory.free,memory.total \
+                          --format=csv,noheader,nounits)" \
+  GPU_MEM_FRACTION="$GPU_MEM_FRACTION" python3 - <<'PY'
+import os
+import sys
+
+frac = float(os.environ["GPU_MEM_FRACTION"])
+gpus = []
+for line in os.environ["GPU_TABLE"].splitlines():
+    if not line.strip():
+        continue
+    idx, uuid, free, total = (f.strip() for f in line.split(","))
+    gpus.append({"idx": idx, "uuid": uuid, "free": int(free), "total": int(total)})
+
+
+def fits(gpu):
+    # Both frameworks size their allocation as a fraction of the card total, so a GPU only
+    # fits a server if it currently has that much free; 1 GiB of slack covers the context.
+    return gpu["free"] >= frac * gpu["total"] + 1024
+
+
+# SLURM advertises the allocation as device indices (or UUIDs) in one of these; the first
+# that names at least two devices wins. CUDA_VISIBLE_DEVICES comes last because a stale
+# value inherited from the surrounding environment is likelier than a stale SLURM_* one.
+source, wanted = "free-memory", []
+for var in ("SANITY_GPUS", "SLURM_STEP_GPUS", "SLURM_JOB_GPUS", "CUDA_VISIBLE_DEVICES"):
+    names = [n for n in os.environ.get(var, "").replace(",", " ").split() if n]
+    if len(names) >= 2:
+        source, wanted = var, names
+        break
+
+by_name = {}
+for gpu in gpus:
+    by_name[gpu["idx"]] = gpu
+    by_name[gpu["uuid"]] = gpu
+
+if wanted:
+    missing = [n for n in wanted if n not in by_name]
+    if missing:
+        sys.exit("{} names devices this node does not expose: {}".format(
+            source, ", ".join(missing)))
+    chosen = [by_name[n] for n in wanted[:2]]
+else:
+    chosen = sorted((g for g in gpus if fits(g)), key=lambda g: -g["free"])[:2]
+
+detail = ", ".join("{idx}/{uuid}: {free}/{total} MiB free".format(**g) for g in gpus)
+if len(chosen) < 2:
+    sys.exit("need 2 GPUs with at least {} of their memory free, found {} ({})".format(
+        frac, len(chosen), detail or "no GPUs visible"))
+if not all(fits(g) for g in chosen):
+    sys.exit("GPUs selected via {} do not have {} of their memory free -- another process "
+             "is using them ({})".format(source, frac, detail))
+print(chosen[0]["uuid"], chosen[1]["uuid"], source)
+PY
+}
+
 log "model: ${MODEL}"
 nvidia-smi -L
+GPU_PAIR="$(select_gpus)"
+read -r PREFILL_GPU DECODE_GPU GPU_SOURCE <<<"$GPU_PAIR"
+log "GPUs chosen via ${GPU_SOURCE} -- prefill: ${PREFILL_GPU}, decode: ${DECODE_GPU}"
 python3 -c "import nixl; from importlib.metadata import version; print('nixl', version('nixl'))"
 
 # Prefetch the model weights before launching the servers. The weights are not baked into
@@ -115,13 +189,13 @@ if [ "$FRAMEWORK" = "vllm" ]; then
   # and they must be host-unique so concurrent jobs on the same node don't collide.
   PREFILL_SIDE_PORT="$(get_next_tcp_port)"
   DECODE_SIDE_PORT="$(get_next_tcp_port)"
-  setsid env CUDA_VISIBLE_DEVICES=0 VLLM_NIXL_SIDE_CHANNEL_PORT="$PREFILL_SIDE_PORT" \
+  setsid env CUDA_VISIBLE_DEVICES="$PREFILL_GPU" VLLM_NIXL_SIDE_CHANNEL_PORT="$PREFILL_SIDE_PORT" \
     vllm serve "$MODEL" --port "$PREFILL_PORT" \
     --enforce-eager --gpu-memory-utilization "$GPU_MEM_FRACTION" \
     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' &
   pids+=($!)
 
-  setsid env CUDA_VISIBLE_DEVICES=1 VLLM_NIXL_SIDE_CHANNEL_PORT="$DECODE_SIDE_PORT" \
+  setsid env CUDA_VISIBLE_DEVICES="$DECODE_GPU" VLLM_NIXL_SIDE_CHANNEL_PORT="$DECODE_SIDE_PORT" \
     vllm serve "$MODEL" --port "$DECODE_PORT" \
     --enforce-eager --gpu-memory-utilization "$GPU_MEM_FRACTION" \
     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' &
@@ -145,14 +219,14 @@ elif [ "$FRAMEWORK" = "sglang" ]; then
   # 8998); make it host-unique so concurrent jobs on the same node don't collide. Both
   # sides are configured with the same port (decode connects to the prefill's bootstrap).
   BOOTSTRAP_PORT="$(get_next_tcp_port)"
-  setsid env CUDA_VISIBLE_DEVICES=0 python3 -m sglang.launch_server --model-path "$MODEL" \
+  setsid env CUDA_VISIBLE_DEVICES="$PREFILL_GPU" python3 -m sglang.launch_server --model-path "$MODEL" \
     --mem-fraction-static "$GPU_MEM_FRACTION" \
     --disaggregation-mode prefill --disaggregation-transfer-backend nixl \
     --disaggregation-bootstrap-port "$BOOTSTRAP_PORT" \
     --trust-remote-code --host 0.0.0.0 --port "$PREFILL_PORT" &
   pids+=($!)
 
-  setsid env CUDA_VISIBLE_DEVICES=1 python3 -m sglang.launch_server --model-path "$MODEL" \
+  setsid env CUDA_VISIBLE_DEVICES="$DECODE_GPU" python3 -m sglang.launch_server --model-path "$MODEL" \
     --mem-fraction-static "$GPU_MEM_FRACTION" \
     --disaggregation-mode decode --disaggregation-transfer-backend nixl \
     --disaggregation-bootstrap-port "$BOOTSTRAP_PORT" \
