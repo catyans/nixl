@@ -98,9 +98,14 @@ trap cleanup EXIT
 #
 # So prefer the allocation SLURM gave us. If it is not visible in the environment, fall back
 # to the two emptiest visible cards, which at least avoids the cards someone else is already
-# using. Selecting by UUID keeps the choice unambiguous no matter how the frameworks
-# enumerate devices, and either way the pick is checked for free memory up front so a doomed
-# run fails in seconds with the per-GPU numbers instead of after the health-check timeout.
+# using. Either way the pick is checked for free memory up front, so a doomed run fails in
+# seconds with the per-GPU numbers instead of after the health-check timeout.
+#
+# The pick is handed to the servers as an nvidia-smi index, not a UUID: vLLM parses
+# CUDA_VISIBLE_DEVICES with int() (platforms/interface.py, device_id_to_physical_device_id)
+# and dies on a UUID, though SGLang accepts one. CUDA_DEVICE_ORDER below keeps those indices
+# meaning the same card in both tools. UUIDs are still used internally to tell the devices
+# apart, since an index and a UUID can name the same GPU.
 select_gpus() {
   GPU_TABLE="$(nvidia-smi --query-gpu=index,uuid,memory.free,memory.total \
                           --format=csv,noheader,nounits)" \
@@ -166,15 +171,18 @@ if len(chosen) < 2:
 if not all(fits(g) for g in chosen):
     sys.exit("GPUs selected via {} do not have {} of their memory free -- another process "
              "is using them ({})".format(source, frac, detail))
-print(chosen[0]["uuid"], chosen[1]["uuid"], source)
+print(chosen[0]["idx"], chosen[0]["uuid"], chosen[1]["idx"], chosen[1]["uuid"], source)
 PY
 }
 
 log "model: ${MODEL}"
 nvidia-smi -L
+# nvidia-smi always enumerates in PCI bus order, CUDA defaults to ordering by device
+# capability, so pin CUDA to the same order to keep an index meaning the same card in both.
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 GPU_PAIR="$(select_gpus)"
-read -r PREFILL_GPU DECODE_GPU GPU_SOURCE <<<"$GPU_PAIR"
-log "GPUs chosen via ${GPU_SOURCE} -- prefill: ${PREFILL_GPU}, decode: ${DECODE_GPU}"
+read -r PREFILL_GPU PREFILL_UUID DECODE_GPU DECODE_UUID GPU_SOURCE <<<"$GPU_PAIR"
+log "GPUs chosen via ${GPU_SOURCE} -- prefill: ${PREFILL_GPU} (${PREFILL_UUID}), decode: ${DECODE_GPU} (${DECODE_UUID})"
 python3 -c "import nixl; from importlib.metadata import version; print('nixl', version('nixl'))"
 
 # Prefetch the model weights before launching the servers. The weights are not baked into
